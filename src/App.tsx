@@ -10,6 +10,8 @@ import {
   query,
   orderBy,
   serverTimestamp,
+  writeBatch,
+  Timestamp,
 } from 'firebase/firestore'
 import { auth, db } from './firebase'
 import AuthForm from './components/AuthForm'
@@ -18,16 +20,45 @@ interface TodoItem {
   id: string
   text: string
   completed: boolean
+  /** 並び順（小さいほど上）。order が無い古いタスクは作成日時（ミリ秒）を使う */
+  order: number
+  /** 作成日時（ミリ秒）。並び順が同じときの順番に使う */
+  createdAt: number | null
 }
 
 const SWIPE_CLOSE_THRESHOLD = 100
+
+/** Firestore の一括書き込みの上限 */
+const BATCH_LIMIT = 500
+
+/** 並び順の小さい順に並べる（同じ場合は作成日時、ID の順） */
+const sortTodos = (items: TodoItem[]): TodoItem[] =>
+  [...items].sort((a, b) =>
+    a.order - b.order ||
+    (a.createdAt ?? Number.MAX_SAFE_INTEGER) - (b.createdAt ?? Number.MAX_SAFE_INTEGER) ||
+    (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  )
+
+/** 末尾に追加するタスクの並び順（今の最大値 + 1） */
+const nextOrder = (items: TodoItem[]): number => {
+  const orders = items.map(t => t.order).filter(o => Number.isFinite(o) && o < Number.MAX_SAFE_INTEGER)
+  return orders.length === 0 ? 0 : Math.max(...orders) + 1
+}
 
 const TODOS_CACHE_KEY = (uid: string) => `todos_cache_${uid}`
 
 const loadCachedTodos = (uid: string): TodoItem[] => {
   try {
     const raw = localStorage.getItem(TODOS_CACHE_KEY(uid))
-    return raw ? (JSON.parse(raw) as TodoItem[]) : []
+    if (!raw) return []
+    // 並び順を保存する前のキャッシュは、保存されている順番のまま表示する
+    return (JSON.parse(raw) as Partial<TodoItem>[]).map((t, i) => ({
+      id: t.id ?? '',
+      text: t.text ?? '',
+      completed: t.completed === true,
+      order: typeof t.order === 'number' ? t.order : i,
+      createdAt: typeof t.createdAt === 'number' ? t.createdAt : null,
+    }))
   } catch {
     return []
   }
@@ -91,6 +122,101 @@ function usePanelSwipe(onClose: () => void) {
   return { panelStyle, isSwipeClosing, onTouchStart, onTouchMove, onTouchEnd }
 }
 
+interface DragState {
+  id: string
+  from: number
+  to: number
+  dy: number
+}
+
+/**
+ * 編集モードでつまみをドラッグしてタスクを並べ替える。
+ * ドラッグ中はつまんだタスクを指に合わせて動かし、他のタスクを入れ替わる位置へずらす。
+ */
+function useReorderDrag(ids: string[], onReorder: (ids: string[]) => void) {
+  const [drag, setDrag] = useState<DragState | null>(null)
+  const itemRefs = useRef(new Map<string, HTMLElement>())
+  const measure = useRef<{ startY: number; centers: number[]; slot: number } | null>(null)
+
+  const setItemRef = (id: string) => (el: HTMLElement | null) => {
+    if (el) itemRefs.current.set(id, el)
+    else itemRefs.current.delete(id)
+  }
+
+  const onPointerDown = (id: string) => (e: React.PointerEvent<HTMLElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return
+    const from = ids.indexOf(id)
+    if (from < 0) return
+    e.preventDefault()
+    e.currentTarget.setPointerCapture(e.pointerId)
+    const rects = ids.map(i => itemRefs.current.get(i)?.getBoundingClientRect())
+    if (rects.some(r => !r)) return
+    const rs = rects as DOMRect[]
+    // 隣のタスクとの間隔（余白込み）を 1 つ分の移動量にする
+    const slot = rs.length > 1
+      ? (from + 1 < rs.length ? rs[from + 1].top - rs[from].top : rs[from].top - rs[from - 1].top)
+      : rs[from].height
+    measure.current = { startY: e.clientY, centers: rs.map(r => r.top + r.height / 2), slot }
+    setDrag({ id, from, to: from, dy: 0 })
+  }
+
+  const onPointerMove = (e: React.PointerEvent<HTMLElement>) => {
+    const m = measure.current
+    if (!drag || !m) return
+    const dy = e.clientY - m.startY
+    const center = m.centers[drag.from] + dy
+    let to = 0
+    m.centers.forEach((c, i) => {
+      if (i !== drag.from && c < center) to++
+    })
+    setDrag({ ...drag, dy, to })
+  }
+
+  const finish = () => {
+    if (drag && drag.to !== drag.from) {
+      const next = [...ids]
+      const [moved] = next.splice(drag.from, 1)
+      next.splice(drag.to, 0, moved)
+      onReorder(next)
+    }
+    measure.current = null
+    setDrag(null)
+  }
+
+  /** キーボードでは ↑ / ↓ で 1 つずつ動かす */
+  const onKeyDown = (id: string) => (e: React.KeyboardEvent<HTMLElement>) => {
+    if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return
+    e.preventDefault()
+    const from = ids.indexOf(id)
+    const to = e.key === 'ArrowUp' ? from - 1 : from + 1
+    if (from < 0 || to < 0 || to >= ids.length) return
+    const next = [...ids]
+    next.splice(from, 1)
+    next.splice(to, 0, id)
+    onReorder(next)
+  }
+
+  /** ドラッグ中のタスクと、ずらすタスクの位置 */
+  const itemStyle = (id: string, index: number): React.CSSProperties | undefined => {
+    if (!drag || !measure.current) return undefined
+    if (id === drag.id) return { transform: `translateY(${drag.dy}px)`, transition: 'none' }
+    const { slot } = measure.current
+    if (drag.from < drag.to && index > drag.from && index <= drag.to) return { transform: `translateY(${-slot}px)` }
+    if (drag.to < drag.from && index >= drag.to && index < drag.from) return { transform: `translateY(${slot}px)` }
+    return undefined
+  }
+
+  const handleProps = (id: string) => ({
+    onPointerDown: onPointerDown(id),
+    onPointerMove,
+    onPointerUp: finish,
+    onPointerCancel: finish,
+    onKeyDown: onKeyDown(id),
+  })
+
+  return { draggingId: drag?.id ?? null, setItemRef, itemStyle, handleProps }
+}
+
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(null)
   const [authLoading, setAuthLoading] = useState(true)
@@ -106,6 +232,9 @@ export default function App() {
 
   const [showMenu, setShowMenu] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
+
+  // 編集モード（タスクの削除と並べ替え）
+  const [isEditMode, setIsEditMode] = useState(false)
 
   const [notificationPermission, setNotificationPermission] = useState<NotificationPermission | 'unsupported'>('unsupported')
 
@@ -201,10 +330,18 @@ export default function App() {
         const todosRef = collection(db, 'users', user.uid, 'todos')
         const q = query(todosRef, orderBy('createdAt', 'asc'))
         unsubscribeTodos = onSnapshot(q, (snapshot) => {
-          const items = snapshot.docs.map(d => ({
-            id: d.id,
-            text: d.data().text as string,
-            completed: d.data().completed as boolean,
+          const items = sortTodos(snapshot.docs.map(d => {
+            // 書き込み中の createdAt は端末の時刻で見積もる
+            const data = d.data({ serverTimestamps: 'estimate' })
+            const createdAt = data.createdAt instanceof Timestamp ? data.createdAt.toMillis() : null
+            return {
+              id: d.id,
+              text: data.text as string,
+              completed: data.completed as boolean,
+              // 並べ替える前の古いタスクには order が無いため、作成日時の順に並べる
+              order: typeof data.order === 'number' ? data.order : (createdAt ?? Number.MAX_SAFE_INTEGER),
+              createdAt,
+            }
           }))
           setTodos(items)
           setTodosLoading(false)
@@ -233,6 +370,7 @@ export default function App() {
     await addDoc(collection(db, 'users', currentUser.uid, 'todos'), {
       text,
       completed: false,
+      order: nextOrder(todos),
       createdAt: serverTimestamp(),
     })
   }
@@ -281,8 +419,40 @@ export default function App() {
     )
   }
 
+  /** 並べ替えた順番で order を 0 から振り直す */
+  const reorderTodos = async (orderedIds: string[]) => {
+    if (!currentUser) return
+    const byId = new Map(todos.map(t => [t.id, t]))
+    const reordered = orderedIds
+      .map(id => byId.get(id))
+      .filter((t): t is TodoItem => t !== undefined)
+      .map((t, i) => ({ ...t, order: i }))
+    // 保存の完了を待たずに画面へ反映する
+    setTodos(reordered)
+    try {
+      for (let i = 0; i < reordered.length; i += BATCH_LIMIT) {
+        const batch = writeBatch(db)
+        for (const t of reordered.slice(i, i + BATCH_LIMIT)) {
+          batch.update(doc(db, 'users', currentUser.uid, 'todos', t.id), { order: t.order })
+        }
+        await batch.commit()
+      }
+    } catch (e) {
+      // 他の端末で削除されたタスクが含まれていた場合など。画面は次の同期で正しい順番に戻る
+      console.error('並べ替えの保存に失敗しました', e)
+    }
+  }
+
+  const reorderDrag = useReorderDrag(todos.map(t => t.id), reorderTodos)
+
+  const startEditMode = () => {
+    setShowMenu(false)
+    setIsEditMode(true)
+  }
+
   const logout = async () => {
     setShowMenu(false)
+    setIsEditMode(false)
     updateBadge(0)
     if (currentUser) clearCachedTodos(currentUser.uid)
     await signOut(auth)
@@ -312,34 +482,46 @@ export default function App() {
       <div className="sticky-top">
         <header className="app-header">
           <h1>Todoリスト</h1>
-          <div className="hamburger-menu" ref={menuRef}>
-            <button
-              className="hamburger-btn"
-              onClick={() => setShowMenu(v => !v)}
-              aria-label="メニューを開く"
-              aria-expanded={showMenu}
-            >
-              <span className="hamburger-line"></span>
-              <span className="hamburger-line"></span>
-              <span className="hamburger-line"></span>
-            </button>
-            {showMenu && (
-              <div className="menu-dropdown menu-fade-enter">
-                <div className="menu-account">
-                  <span className="menu-account-email">{currentUser.email}</span>
+          {isEditMode ? (
+            <button className="edit-done-btn" onClick={() => setIsEditMode(false)}>完了</button>
+          ) : (
+            <div className="hamburger-menu" ref={menuRef}>
+              <button
+                className="hamburger-btn"
+                onClick={() => setShowMenu(v => !v)}
+                aria-label="メニューを開く"
+                aria-expanded={showMenu}
+              >
+                <span className="hamburger-line"></span>
+                <span className="hamburger-line"></span>
+                <span className="hamburger-line"></span>
+              </button>
+              {showMenu && (
+                <div className="menu-dropdown menu-fade-enter">
+                  <div className="menu-account">
+                    <span className="menu-account-email">{currentUser.email}</span>
+                  </div>
+                  <div className="menu-divider"></div>
+                  <button className="menu-item-btn" onClick={startEditMode}>
+                    <svg className="menu-item-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M12 20h9"/>
+                      <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>
+                    </svg>
+                    編集
+                  </button>
+                  <div className="menu-divider"></div>
+                  <button className="menu-logout-btn" onClick={logout}>
+                    <svg className="menu-logout-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
+                      <polyline points="16 17 21 12 16 7"/>
+                      <line x1="21" y1="12" x2="9" y2="12"/>
+                    </svg>
+                    ログアウト
+                  </button>
                 </div>
-                <div className="menu-divider"></div>
-                <button className="menu-logout-btn" onClick={logout}>
-                  <svg className="menu-logout-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
-                    <polyline points="16 17 21 12 16 7"/>
-                    <line x1="21" y1="12" x2="9" y2="12"/>
-                  </svg>
-                  ログアウト
-                </button>
-              </div>
-            )}
-          </div>
+              )}
+            </div>
+          )}
         </header>
 
         <div className="progress-section">
@@ -368,8 +550,42 @@ export default function App() {
         )}
       </div>
 
-      <div className="todo-list">
-        {todos.map(todo => (
+      <div className={`todo-list${isEditMode ? ' editing' : ''}`}>
+        {isEditMode && todos.map((todo, index) => (
+          <div
+            key={todo.id}
+            ref={reorderDrag.setItemRef(todo.id)}
+            className={`todo-item edit-item${todo.completed ? ' completed' : ''}${reorderDrag.draggingId === todo.id ? ' dragging' : ''}`}
+            style={reorderDrag.itemStyle(todo.id, index)}
+          >
+            <button
+              className="edit-item-delete-btn"
+              onClick={() => deleteTodo(todo.id)}
+              aria-label={`「${todo.text}」を削除`}
+            >
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <polyline points="3 6 5 6 21 6"/>
+                <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+                <path d="M10 11v6"/>
+                <path d="M14 11v6"/>
+                <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>
+              </svg>
+            </button>
+            <span className="todo-text">{todo.text}</span>
+            <button
+              className="drag-handle"
+              aria-label={`「${todo.text}」を並べ替え（↑↓キーで移動）`}
+              {...reorderDrag.handleProps(todo.id)}
+            >
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+                <line x1="4" y1="8" x2="20" y2="8"/>
+                <line x1="4" y1="12" x2="20" y2="12"/>
+                <line x1="4" y1="16" x2="20" y2="16"/>
+              </svg>
+            </button>
+          </div>
+        ))}
+        {!isEditMode && todos.map(todo => (
           <div
             key={todo.id}
             className={`todo-item${todo.completed ? ' completed' : ''}`}
@@ -390,9 +606,11 @@ export default function App() {
         )}
       </div>
 
-      <button className="fab" onClick={openAddPanel} aria-label="タスクを追加">
-        <span className="fab-icon">＋</span>
-      </button>
+      {!isEditMode && (
+        <button className="fab" onClick={openAddPanel} aria-label="タスクを追加">
+          <span className="fab-icon">＋</span>
+        </button>
+      )}
 
       {overlayVisible && (
         <div
