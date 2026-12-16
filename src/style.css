@@ -325,6 +325,32 @@ input[type="text"]:focus {
   margin: 0;
 }
 
+.menu-item-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 0.5em;
+  text-align: left;
+  background: none;
+  border: none;
+  border-radius: 0;
+  padding: 0.85em 1em;
+  font-size: 0.9em;
+  color: #213547;
+  cursor: pointer;
+}
+
+.menu-item-btn:hover {
+  background-color: rgba(102, 126, 234, 0.08);
+  border-color: transparent;
+}
+
+.menu-item-icon {
+  width: 1em;
+  height: 1em;
+  flex-shrink: 0;
+}
+
 .menu-logout-btn {
   width: 100%;
   display: flex;
@@ -627,4 +653,84 @@ input[type="text"]:focus {
 .add-btn:not(:disabled):hover {
   opacity: 0.88;
   border-color: transparent;
+}
+
+/* ---- 編集モード（削除と並べ替え） ---- */
+
+.edit-done-btn {
+  flex-shrink: 0;
+  background: #667eea;
+  color: #fff;
+  border: none;
+  padding: 0.4em 1.1em;
+  font-weight: 600;
+}
+
+.edit-done-btn:hover {
+  opacity: 0.88;
+  border-color: transparent;
+}
+
+.todo-item.edit-item {
+  cursor: default;
+  padding-top: 0.5em;
+  padding-bottom: 0.5em;
+  gap: 0.6em;
+  position: relative;
+  transition: transform 0.2s ease, box-shadow 0.15s;
+}
+
+.todo-item.edit-item:hover {
+  background-color: #ffffff;
+  box-shadow: none;
+}
+
+.todo-item.edit-item.dragging {
+  z-index: 5;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.15);
+}
+
+.edit-item-delete-btn,
+.drag-handle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  flex-shrink: 0;
+  border: none;
+  border-radius: 8px;
+  background: none;
+}
+
+.edit-item-delete-btn {
+  color: #dc2626;
+}
+
+.edit-item-delete-btn:hover {
+  background-color: #fee2e2;
+  border-color: transparent;
+}
+
+.drag-handle {
+  color: rgba(33, 53, 71, 0.45);
+  cursor: grab;
+  /* ドラッグ中に画面がスクロールしないようにする */
+  touch-action: none;
+}
+
+.drag-handle:hover {
+  background-color: rgba(33, 53, 71, 0.06);
+  border-color: transparent;
+}
+
+.todo-item.dragging .drag-handle {
+  cursor: grabbing;
+}
+
+.edit-item-delete-btn svg,
+.drag-handle svg {
+  width: 20px;
+  height: 20px;
 }
