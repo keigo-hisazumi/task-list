@@ -7,6 +7,7 @@ import {
   updateDoc,
   doc,
   onSnapshot,
+  getDocsFromServer,
   query,
   orderBy,
   serverTimestamp,
@@ -258,21 +259,53 @@ export default function App() {
     }
   }, [])
 
+  // リストが変わるたびにバッジを更新する
   useEffect(() => {
     if (!badgeReady) return
     updateBadge(incompleteCount)
-
-    // バックグラウンドへ移行する直前にもバッジを再設定する
-    const handleHide = () => {
-      if (document.visibilityState === 'hidden') updateBadge(incompleteCount)
-    }
-    document.addEventListener('visibilitychange', handleHide)
-    window.addEventListener('pagehide', handleHide)
-    return () => {
-      document.removeEventListener('visibilitychange', handleHide)
-      window.removeEventListener('pagehide', handleHide)
-    }
   }, [badgeReady, incompleteCount, updateBadge])
+
+  // イベントの処理から最新の値を読めるよう ref にも持つ
+  const badgeStateRef = useRef({ ready: false, count: 0 })
+  badgeStateRef.current = { ready: badgeReady, count: incompleteCount }
+  // 端末内の変更がサーバーへ未送信の間は、サーバーの件数でバッジを上書きしない
+  const hasPendingWritesRef = useRef(false)
+
+  useEffect(() => {
+    if (!currentUser) return
+    const uid = currentUser.uid
+
+    /** サーバーから最新の未完了タスク数を取り直してバッジに反映する */
+    const refreshFromServer = async () => {
+      try {
+        const snapshot = await getDocsFromServer(collection(db, 'users', uid, 'todos'))
+        if (hasPendingWritesRef.current || auth.currentUser?.uid !== uid) return
+        updateBadge(snapshot.docs.filter(d => d.data().completed !== true).length)
+      } catch {
+        // オフラインなど。リアルタイム同期が再開したときに更新される
+      }
+    }
+
+    const handleVisibility = () => {
+      const { ready, count } = badgeStateRef.current
+      if (!ready) return
+      // バックグラウンドへ移行する直前と、アプリに戻ったときにバッジを再設定する
+      updateBadge(count)
+      // アプリを閉じている間に別の端末などで変わった分は、iOS ではリアルタイム同期の再開が
+      // 遅れることがあるため、サーバーから直接取り直す
+      if (document.visibilityState === 'visible') void refreshFromServer()
+    }
+
+    document.addEventListener('visibilitychange', handleVisibility)
+    window.addEventListener('pagehide', handleVisibility)
+    // bfcache から復元されたとき
+    window.addEventListener('pageshow', handleVisibility)
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility)
+      window.removeEventListener('pagehide', handleVisibility)
+      window.removeEventListener('pageshow', handleVisibility)
+    }
+  }, [currentUser, updateBadge])
 
   const closeAddPanel = useCallback(() => {
     setShowAddPanel(false)
@@ -329,7 +362,8 @@ export default function App() {
 
         const todosRef = collection(db, 'users', user.uid, 'todos')
         const q = query(todosRef, orderBy('createdAt', 'asc'))
-        unsubscribeTodos = onSnapshot(q, (snapshot) => {
+        unsubscribeTodos = onSnapshot(q, { includeMetadataChanges: true }, (snapshot) => {
+          hasPendingWritesRef.current = snapshot.metadata.hasPendingWrites
           const items = sortTodos(snapshot.docs.map(d => {
             // 書き込み中の createdAt は端末の時刻で見積もる
             const data = d.data({ serverTimestamps: 'estimate' })
