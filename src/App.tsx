@@ -32,9 +32,10 @@ const SWIPE_CLOSE_THRESHOLD = 100
 /** Firestore の一括書き込みの上限 */
 const BATCH_LIMIT = 500
 
-/** 並び順の小さい順に並べる（同じ場合は作成日時、ID の順） */
+/** 未完了のタスクを上、完了したタスクを下にまとめ、それぞれ並び順の小さい順に並べる（同じ場合は作成日時、ID の順） */
 const sortTodos = (items: TodoItem[]): TodoItem[] =>
   [...items].sort((a, b) =>
+    Number(a.completed) - Number(b.completed) ||
     a.order - b.order ||
     (a.createdAt ?? Number.MAX_SAFE_INTEGER) - (b.createdAt ?? Number.MAX_SAFE_INTEGER) ||
     (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
@@ -453,13 +454,17 @@ export default function App() {
     )
   }
 
-  /** 並べ替えた順番で order を 0 から振り直す */
+  /**
+   * 並べ替えた順番で order を 0 から振り直す。
+   * 完了したタスクは常に下にまとめるため、未完了 → 完了の順に分けてから振る
+   */
   const reorderTodos = async (orderedIds: string[]) => {
     if (!currentUser) return
     const byId = new Map(todos.map(t => [t.id, t]))
-    const reordered = orderedIds
+    const moved = orderedIds
       .map(id => byId.get(id))
       .filter((t): t is TodoItem => t !== undefined)
+    const reordered = [...moved.filter(t => !t.completed), ...moved.filter(t => t.completed)]
       .map((t, i) => ({ ...t, order: i }))
     // 保存の完了を待たずに画面へ反映する
     setTodos(reordered)
